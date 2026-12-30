@@ -686,6 +686,8 @@ export function Sessions() {
   const jobDone = job?.done ?? 0;
   const jobTotal = job?.total ?? 0;
   const jobSkipped = job?.skipped ?? 0;
+  const sumProgress =
+    jobStage === 'summarize' && jobTotal > 0 ? ` ${Math.floor((jobDone / jobTotal) * 100)}%` : '';
   const stageLabel: Record<RefineStage, string> = {
     rewrite: t('sessions.stageRewrite'),
     segment: t('sessions.stageSegment'),
@@ -988,7 +990,7 @@ export function Sessions() {
               <span>{jobStage ? stageLabel[jobStage] : t('sessions.refining')}</span>
               {jobTotal > 0 && (
                 <span className="sess-refine-count">
-                  {jobStage === 'rewrite'
+                  {jobStage === 'rewrite' || jobStage === 'summarize'
                     ? `${Math.floor((jobDone / jobTotal) * 100)}%`
                     : t('sessions.refineProgress', { done: jobDone, total: jobTotal, pct: Math.floor((jobDone / jobTotal) * 100) })}
                 </span>
@@ -1071,7 +1073,7 @@ export function Sessions() {
             {t('sessions.summary')}
             {summary?.state === 'partial' && <span className="sess-summary-badge">{t('sessions.summaryPartial')}</span>}
             {summary?.stale && <span className="sess-summary-badge">{t('sessions.summaryStaleShort')}</span>}
-            {sumGenerating && <span className="sess-summary-badge">{sumStageLabel}</span>}
+            {sumGenerating && <span className="sess-summary-badge">{sumStageLabel}{sumProgress}</span>}
           </h3>
 
           <div className="sess-reference">
@@ -1175,7 +1177,7 @@ export function Sessions() {
               </button>
             </div>
           ) : sumGenerating ? (
-            <p className="sess-hint">{sumStageLabel}</p>
+            <p className="sess-hint">{sumStageLabel}{sumProgress}</p>
           ) : summary?.state === 'no_llm' ? (
             <div className="sess-summary-cta">
               <p className="sess-summary-error">{t('sessions.summaryNoLlm')}</p>

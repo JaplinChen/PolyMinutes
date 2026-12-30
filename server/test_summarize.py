@@ -361,7 +361,8 @@ def test_parse_notes_takes_the_speaker_from_the_cited_line():
     assert notes == [SummaryLine("S2", "vi", "週五交貨", 12), SummaryLine("S1", "zh", "S1 反對", 11)]
 
 
-def _long_meeting(notes_reply: Callable[[list[int]], str]) -> tuple[dict, str, list[str]]:
+def _long_meeting(notes_reply: Callable[[list[int]], str],
+                  items_reply: str = "") -> tuple[dict, str, list[str]]:
     lines = [SummaryLine("S1", "zh", f"{i:04d}" + "x" * 96, i) for i in range(1, 301)]
     prompts: list[str] = []
 
@@ -369,6 +370,8 @@ def _long_meeting(notes_reply: Callable[[list[int]], str]) -> tuple[dict, str, l
         prompts.append(prompt)
         if "Take notes on it" in prompt:
             return notes_reply([i for i in range(1, 301) if f"\n[{i}] " in prompt])
+        if prompt.startswith("List what came out"):
+            return items_reply
         return _valid(decisions=["the last word || 300"])
     return *S.summarize(lines, ["zh", "vi"], chat), prompts
 
@@ -376,8 +379,8 @@ def _long_meeting(notes_reply: Callable[[list[int]], str]) -> tuple[dict, str, l
 def test_summarize_reads_every_line_of_a_long_meeting():
     out, status, prompts = _long_meeting(lambda ids: "\n".join(f"- point {i} [{i}]" for i in ids))
     assert status == "ok"
-    notes, finals = prompts[:3], prompts[3:]
-    assert len(finals) == 2, "the notes are taken once, not once per language"
+    notes, finals = prompts[:3], [p for p in prompts[3:] if p.startswith("Summarize")]
+    assert len(finals) == 2 and len(prompts) == 7, "the notes are taken once, not once per language"
     assert all(sum(f"\n[{i}] " in p for p in notes) == 1 for i in range(1, 301))
     assert all(f"[{i}] S1(zh): point {i}\n" in finals[0] for i in range(1, 301))
     assert out["vi"]["decisions"] == [{"text": "the last word", "line": 300}]
@@ -428,6 +431,55 @@ def test_summarize_raises_when_no_call_got_through():
         pass
     else:
         raise AssertionError("an unreachable model was stored as a failed summary")
+
+
+def test_summarize_gives_up_on_a_model_that_is_down():
+    calls = []
+    def chat(prompt: str) -> str:
+        calls.append(prompt)
+        raise TimeoutError("timed out")
+    lines = [SummaryLine("S1", "zh", "x" * 100, id=i) for i in range(1, 301)]
+    try:
+        S.summarize(lines, ["zh", "vi", "en"], chat)
+    except TimeoutError:
+        assert len(calls) == 2, len(calls)
+    else:
+        raise AssertionError("a dead model was stored as a failed summary")
+
+
+def test_summarize_reports_progress_over_parts_and_languages():
+    seen = []
+    def chat(prompt: str) -> str:
+        return "- point [1]\n- point [299]\n- point [150]" if "Take notes on it" in prompt else _valid()
+    lines = [SummaryLine("S1", "zh", "x" * 100, id=i) for i in range(1, 301)]
+    S.summarize(lines, ["zh", "vi"], chat, on_progress=lambda d, t: seen.append((d, t)))
+    assert seen == [(0, 5), (1, 5), (2, 5), (3, 5), (4, 5)], seen
+    seen.clear()
+    S.summarize(lines[:3], ["zh", "vi"], chat, on_progress=lambda d, t: seen.append((d, t)))
+    assert seen == [(0, 2), (1, 2)], seen
+
+
+def test_long_meeting_items_come_from_their_own_call():
+    notes = lambda ids: "\n".join(f"- point {i} [{i}]" for i in ids)
+    full = "DECISIONS:\n- a || 1\nACTIONS:\n- b || S1 || 2\n- c || S9 || 3\nRISKS:\nOPEN_QUESTIONS:\n"
+    out, status, _ = _long_meeting(notes, full)
+    assert status == "ok" and out["zh"]["title"]
+    assert out["zh"]["decisions"] == [{"text": "a", "line": 1}]
+    assert [(a["text"], a["speaker"], a["line"]) for a in out["zh"]["actions"]] == [("b", "S1", 2), ("c", "", 3)]
+    # Cut off before its last section, or citing less than the summary reply did: keep what that had.
+    for bad in ("DECISIONS:\n- a || 1\nACTIONS:\n- b || S1 || 2", full.replace("||", "")):
+        out, _, _ = _long_meeting(notes, bad)
+        assert out["zh"]["decisions"] == [{"text": "the last word", "line": 300}], bad
+
+
+def test_background_notes_come_out_of_the_parts_room():
+    prompts = []
+    def chat(prompt: str) -> str:
+        prompts.append(prompt)
+        return "- point [1]"
+    lines = [SummaryLine("S1", "zh", "x" * 100, id=i) for i in range(1, 116)]
+    S.condense(lines, "zh", chat, reference="r" * 5000)
+    assert max(p.count("S1(zh)") for p in prompts) <= 100
 
 
 def main() -> None:
