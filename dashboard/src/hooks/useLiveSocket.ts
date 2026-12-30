@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { API_BASE_URL } from '../services/api';
+import { API_BASE_URL, request } from '../services/api';
 import { mergeLine } from '../utils/mergeLine';
 import type { DisplaySettings } from '../services/app.api';
 
@@ -102,7 +102,11 @@ export function useLiveSocket() {
       socket.onclose = () => {
         setConnected(false);
         // The TV is unattended, so reconnect on its own rather than waiting for someone to reload.
-        if (!closed) retry.current = window.setTimeout(connect, 2000);
+        if (closed) return;
+        retry.current = window.setTimeout(connect, 2000);
+        // A refused socket does not say why; a revoked token shows here, and request() then reloads
+        // into the sign-in form.
+        void request('/health').catch(() => {});
       };
     };
 
