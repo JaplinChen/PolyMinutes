@@ -601,9 +601,9 @@ def session_video(session_id: int, request: Request) -> Response:
         return FileResponse(path, media_type=kind, filename=path.name,
                             content_disposition_type="inline")
     start = int(match.group(1))
-    if start >= size:
-        return Response(status_code=416, headers={**head, "Content-Range": f"bytes */{size}"})
     end = min(int(match.group(2) or size), start + VIDEO_CHUNK - 1, size - 1)
+    if end < start:
+        return Response(status_code=416, headers={**head, "Content-Range": f"bytes */{size}"})
     with path.open("rb") as f:
         f.seek(start)
         block = f.read(end - start + 1)
