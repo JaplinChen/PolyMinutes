@@ -1,5 +1,6 @@
 // API Service Layer for PolyMinutes Dashboard
-// Single-user local app: the server listens on localhost only, so there is no auth header.
+// No auth header: this machine needs none, and other devices carry the access token as a cookie
+// (server/access.py).
 
 import { warnIfInsecureHttpUrl } from '../utils/urlSecurity.ts';
 
@@ -28,6 +29,9 @@ export async function request<T>(endpoint: string, options: RequestInit = {}): P
   const response = await fetch(`${API_BASE_URL}${endpoint}`, { ...options, headers });
 
   if (!response.ok) {
+    // The token was revoked under an open page; the server answers a reload with its sign-in form.
+    // Not in dev, where Vite would answer with this same page and loop.
+    if (response.status === 401 && import.meta.env?.PROD) window.location.reload();
     // On a non-JSON body fall through to `HTTP <status>` rather than statusText: the status code is
     // what the toast connection-lost de-dup matches on, and statusText is empty over HTTP/2 anyway.
     const error = await response.json().catch(() => ({}));

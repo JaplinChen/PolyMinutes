@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -21,7 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, jobs, llm, postmeeting, postprocess, translate
+from . import access, config, jobs, llm, postmeeting, postprocess, translate
 from .hub import Hub
 from .store import Store
 
@@ -42,6 +43,17 @@ class _QuietPolls(logging.Filter):
 
 
 logging.getLogger("uvicorn.access").addFilter(_QuietPolls())
+
+
+def _hide_token(record: logging.LogRecord) -> bool:
+    """Signing in puts the access token in a URL; a log someone pastes elsewhere must not carry it."""
+    if isinstance(record.args, tuple):
+        record.args = tuple(re.sub(r"([?&]token=)[^&\s]*", r"\1***", a) if isinstance(a, str) else a
+                            for a in record.args)
+    return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_hide_token)
 
 DIST = config.ROOT / "dashboard" / "dist"
 CLIP_SECONDS = 4
@@ -146,6 +158,8 @@ def _stop_capture(refine: bool = True) -> dict:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     hub.bind(asyncio.get_running_loop())
+    access.token()  # created now, so it exists before the first person asks for it
+    log.info("other machines need the access token in %s", access.TOKEN_PATH)
     yield
     # No refine on the way out: the worker is a daemon thread, so scheduling one here would either
     # be killed halfway or hold the process open past the point the user asked it to stop.
@@ -163,6 +177,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# Added last, so it runs first: nothing behind it answers a caller it has not let in.
+app.add_middleware(access.Gate)
 
 # Imported here, not at the top: each router reads `main.store` and friends, so they have to exist
 # before the modules are loaded.
@@ -199,6 +215,14 @@ def unknown_api(path: str) -> None:
 
 # ── static dashboard ────────────────────────────────────────────────────
 
+def _page_file(path: str) -> Path:
+    # Resolved before it is trusted: "..%2f" arrives here decoded, and an absolute path replaces
+    # DIST outright, so the unresolved join served any file on the machine.
+    candidate = (DIST / path).resolve()
+    inside = candidate.is_relative_to(DIST.resolve()) and candidate.is_file()
+    return candidate if inside else DIST / "index.html"
+
+
 if DIST.is_dir():
     app.mount("/assets", StaticFiles(directory=DIST / "assets"), name="assets")
 
@@ -208,7 +232,4 @@ if DIST.is_dir():
         # /api paths never reach here — unknown_api above claims them, for every method, so a
         # stale endpoint answers a named 404 rather than the HTML shell with status 200 (which
         # surfaced as a JSON parse error) or a bare 405 from falling through to a GET-only route.
-        candidate = DIST / path
-        if path and candidate.is_file():
-            return FileResponse(candidate)
-        return FileResponse(DIST / "index.html")
+        return FileResponse(_page_file(path))
