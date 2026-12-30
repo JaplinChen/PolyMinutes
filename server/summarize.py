@@ -8,20 +8,28 @@ attached. JSON was tried first, but a long detailed summary leaves newlines and 
 inside the string and no longer parses; labelled sections carry multi-line prose verbatim. Three
 languages in one call truncated the reply inside the token budget, hence one language per call.
 
+A meeting too long for one prompt is read in parts first, each condensed into cited notes, and every
+language is then written from those notes. Sampling it down instead, as this did until 2026-12, left
+the model 29-69% of ten of the eleven real meetings, and a decision on a dropped line was just gone.
+
 Pure orchestration: the chat callable comes from the caller (refine.anthropic_chat or ollama_chat,
 so the privacy choice made there carries over) and nothing here touches the store.
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from typing import Callable
 
-from . import config
+from . import config, jobs
 from .translate import language_name
 
-# Fits Ollama's num_ctx=8192 tokens for CJK-heavy text with prompt overhead.
+log = logging.getLogger("polyminutes")
+
+# About 12,000 tokens with the per-line tags and the rules, measured on a real meeting, out of the
+# summary stage's num_ctx=16384. The rest is the reply's.
 INPUT_BUDGET = 12_000
 
 RULES_PATH = config.ROOT / "summary_rules.md"
@@ -110,22 +118,8 @@ def sample(lines: list[SummaryLine], budget_chars: int = INPUT_BUDGET) -> tuple[
 REFERENCE_BUDGET = 2000
 
 
-def build_prompt(lines: list[SummaryLine], lang: str, rules: str,
-                 speakers: dict[str, str] | None = None, sampled: bool = False,
-                 total_chars: int | None = None, reference: str = "") -> str:
-    """One language per call — a multi-language reply truncates inside the token budget."""
-    # Length target is set by the whole meeting, not by however much survived sampling.
-    total = total_chars if total_chars is not None else sum(len(l.text) for l in lines)
-    target = target_chars(total)
-
-    parts = [
-        f"Summarize this meeting transcript. Write everything in {language_name(lang)}.",
-        "",
-        "Rules:",
-        rules,
-        "",
-        f"The summary text should be about {target} characters.",
-    ]
+def _context(speakers: dict[str, str] | None, reference: str) -> list[str]:
+    parts = []
     # Reference before the transcript: the model reads the meeting's own agenda, attendees and terms
     # first, so a mis-heard product name or an unstated priority is corrected against it. Marked as
     # background, not content, so nothing here is summarised as if it had been said.
@@ -137,11 +131,98 @@ def build_prompt(lines: list[SummaryLine], lang: str, rules: str,
     # tells the model nothing it cannot see in the transcript.
     if speakers:
         parts += ["", "Speakers:"] + [f"{code} = {label}" for code, label in speakers.items()]
-    if sampled:
-        parts += ["", "The transcript below is an evenly-sampled excerpt of a longer meeting."]
+    return parts
 
-    parts += ["", "Transcript (each line is tagged [line_id]):"]
-    parts += [f"[{l.id}] {l.speaker}({l.lang}): {l.text}" for l in lines]
+
+def _transcript(lines: list[SummaryLine]) -> list[str]:
+    return ["", "Transcript (each line is tagged [line_id]):"] + [
+        f"[{l.id}] {l.speaker}({l.lang}): {l.text}" for l in lines]
+
+
+def split(lines: list[SummaryLine], budget_chars: int = INPUT_BUDGET) -> list[list[SummaryLine]]:
+    """Consecutive parts of about equal size, as few as fit the budget. Equal, not filled in turn:
+    that leaves a last part of a few lines, which would get as much of the notes as an hour does."""
+    total = sum(len(l.text) for l in lines)
+    count = max(1, -(-total // budget_chars))
+    parts: list[list[SummaryLine]] = [[] for _ in range(count)]
+    seen = 0
+    for line in lines:
+        parts[min(count - 1, seen * count // max(1, total))].append(line)
+        seen += len(line.text)
+    return [p for p in parts if p]
+
+
+def build_notes_prompt(lines: list[SummaryLine], lang: str, part: int, parts: int, chars: int,
+                       speakers: dict[str, str] | None = None, reference: str = "") -> str:
+    return "\n".join([
+        f"This is part {part} of {parts} of one meeting's transcript. Take notes on it, in "
+        f"{language_name(lang)}, for a colleague who will write the full minutes from your notes alone.",
+        *_context(speakers, reference),
+        *_transcript(lines),
+        "",
+        f"Write about {chars} characters of notes, one point per line, in the order it was said:",
+        "- <the point> [<line_id>]",
+        "",
+        "Cover the whole part evenly, through to its last line. Never leave out a decision, a task",
+        "and who takes it, a deadline, a risk, an objection or an unanswered question.",
+        "Keep numbers, dates, names, product codes, reasons and telling quotes exactly.",
+        "Say who said it, by speaker code. Say whether it was decided or only suggested.",
+        "Every line ends with one [line_id] from the transcript above. No headings, nothing else.",
+    ])
+
+
+def parse_notes(raw: str, source: list[SummaryLine]) -> list[SummaryLine]:
+    """Notes as transcript lines, so the summary prompt and its citation check take them as they are.
+
+    Speaker and language come from the cited line, not from the model. A note that cites no real line
+    is dropped: it is a heading, or a claim nobody could check.
+    """
+    by_id = {l.id: l for l in source}
+    notes = []
+    for item in _bullets(raw):
+        text, line = _pull_citation(item, frozenset(by_id))
+        if text and line in by_id:
+            notes.append(SummaryLine(by_id[line].speaker, by_id[line].lang, text, line))
+    return notes
+
+
+def condense(lines: list[SummaryLine], lang: str, chat: Callable[[str], str],
+             speakers: dict[str, str] | None = None, reference: str = "") -> list[SummaryLine]:
+    """The whole meeting as cited notes that fit one prompt."""
+    parts = split(lines)
+    share = INPUT_BUDGET // len(parts)
+    out: list[SummaryLine] = []
+    for i, part in enumerate(parts, 1):
+        prompt = build_notes_prompt(part, lang, i, len(parts), share, speakers, reference)
+        notes = parse_notes(chat(prompt), part) or parse_notes(chat(prompt), part)
+        if not notes:
+            log.warning("summary: no usable notes for part %d of %d, sampling it", i, len(parts))
+        # Sampled either way: notes that overran their share, or the part itself when there are none.
+        out += sample(notes or part, share)[0]
+    return out
+
+
+def build_prompt(lines: list[SummaryLine], lang: str, rules: str,
+                 speakers: dict[str, str] | None = None, condensed: bool = False,
+                 total_chars: int | None = None, reference: str = "") -> str:
+    """One language per call — a multi-language reply truncates inside the token budget."""
+    # Length target is set by the whole meeting, not by however short its notes are.
+    total = total_chars if total_chars is not None else sum(len(l.text) for l in lines)
+    target = target_chars(total)
+
+    parts = [
+        f"Summarize this meeting transcript. Write everything in {language_name(lang)}.",
+        "",
+        "Rules:",
+        rules,
+        "",
+        f"The summary text should be about {target} characters.",
+    ]
+    parts += _context(speakers, reference)
+    if condensed:
+        parts += ["", "The transcript below is condensed: notes taken in order over the whole meeting,",
+                  "each tagged with the line it came from."]
+    parts += _transcript(lines)
 
     # A long detailed summary does not survive being wrapped in a JSON string — local models leave
     # the newlines and 「」 quotes inside it unescaped and the JSON no longer parses. Labelled
@@ -213,8 +294,8 @@ def _cite(raw_id: str, valid_lines: frozenset[int]) -> int | None:
 # only a bracketed id is stripped. After it, any run of more ids/brackets/ranges/pipes/commas is eaten
 # too, so `| [31], [98]` and `[125]、[130]` leave clean text. The captured group is the first id.
 _TRAIL_CITE = re.compile(
-    r"[\s(（|｜&＆]*\[(\d+)(?:\s*[,，]\s*\d+)*\]"
-    r"(?:[\s,，、|｜~\-–&＆]*\[?\d+(?:\s*[,，]\s*\d+)*\]?)*"
+    r"[\s(（|｜&＆]*\[(\d+)(?:\s*[,，、~\-–]\s*\d+)*\]"
+    r"(?:[\s,，、|｜~\-–&＆]*\[?\d+(?:\s*[,，、~\-–]\s*\d+)*\]?)*"
     r"[)）\s。，,.、|｜&＆]*$")
 
 
@@ -315,6 +396,9 @@ def parse_response(raw: str, valid_speakers: frozenset[str] = frozenset(),
         raise ValueError(f"missing TITLE section: {raw[:200]!r}")
     if not summary:
         raise ValueError(f"missing SUMMARY section: {raw[:200]!r}")
+    if len(sections) <= 2:
+        # A summary that looped until the token cap cut it off never reaches the sections after it.
+        raise ValueError(f"reply stops inside SUMMARY: {raw[-200:]!r}")
 
     decisions = _cited_bullets("\n".join(sections.get("DECISIONS", [])), valid_lines)
 
@@ -347,7 +431,7 @@ def retry_prompt(original: str, bad_reply: str, error: str) -> str:
         "Your previous reply was rejected:",
         f"  error: {error}",
         f"  reply: {bad_reply[:500]}",
-        "Answer again using ONLY the four labelled sections above. No other text.",
+        "Answer again using ONLY the six labelled sections above. No other text.",
     ])
 
 
@@ -386,27 +470,44 @@ def summarize(lines: list[SummaryLine], languages: list[str], chat: Callable[[st
               reference: str = "") -> tuple[dict, str]:
     """One summary per language; a language whose reply fails schema twice is simply missing."""
     rules = load_rules()
+    errors: list[Exception] = []
+
+    def ask(prompt: str) -> str:
+        """An empty reply for a call that failed, so one timeout costs its part or its language and
+        not the many minutes of work around it."""
+        try:
+            return chat(prompt)
+        except jobs.Cancelled:
+            raise
+        except Exception as exc:
+            log.exception("summary: a model call failed")
+            errors.append(exc)
+            return ""
+
     total = sum(len(l.text) for l in lines)
-    sampled_lines, sampled = sample(lines)
+    condensed = total > INPUT_BUDGET and bool(languages)
+    # Once, in the first language, and shared: each language re-reading the meeting would cost three
+    # times the calls and let the three summaries disagree about what happened.
+    shown = condense(lines, languages[0], ask, speakers, reference) if condensed else lines
     # The codes the transcript actually uses. The model is told to use these exactly; this is what
     # holds it to that when it does not.
     valid = frozenset(l.speaker for l in lines if l.speaker)
-    # Only the ids the model was shown can be cited; a long meeting is sampled, so an id outside the
-    # excerpt is as invented as one that never existed.
-    valid_lines = frozenset(l.id for l in sampled_lines if l.id)
+    # Only the ids the model was shown can be cited; a long meeting is condensed, so an id outside its
+    # notes is as invented as one that never existed.
+    valid_lines = frozenset(l.id for l in shown if l.id)
 
     out: dict[str, dict] = {}
     for lang in languages:
         if should_stop and should_stop():
             break
-        prompt = build_prompt(sampled_lines, lang, rules, speakers, sampled, total_chars=total,
+        prompt = build_prompt(shown, lang, rules, speakers, condensed, total_chars=total,
                               reference=reference)
-        raw = chat(prompt)
+        raw = ask(prompt)
         try:
             parsed = parse_response(raw, valid, valid_lines)
         except ValueError as first:
             try:
-                raw = chat(retry_prompt(prompt, raw, str(first)))
+                raw = ask(retry_prompt(prompt, raw, str(first)))
                 parsed = parse_response(raw, valid, valid_lines)
             except ValueError:
                 continue  # both schema attempts failed; recorded as missing (status below)
@@ -416,16 +517,20 @@ def summarize(lines: list[SummaryLine], languages: list[str], chat: Callable[[st
         # the schema retry above does not catch, since the sections are all present. One more try
         # nudging the format; keep it only if it actually cites, else keep the (uncited) content.
         if valid_lines:
-            cited, total = _cited_count(parsed)
-            if total and not cited:
+            cited, items = _cited_count(parsed)
+            if items and not cited:
                 try:
-                    retried = parse_response(chat(retry_cite_prompt(prompt, raw)), valid, valid_lines)
+                    retried = parse_response(ask(retry_cite_prompt(prompt, raw)), valid, valid_lines)
                     if _cited_count(retried)[0]:
                         parsed = retried
                 except ValueError:
                     pass
         out[lang] = parsed
 
+    if errors and not out:
+        # Raised, not returned: "failed" is stored over the summary the meeting already had, and a
+        # model that is merely switched off should not cost it that.
+        raise errors[-1]
     if len(out) == len(languages):
         return out, "ok"
     return out, "partial" if out else "failed"

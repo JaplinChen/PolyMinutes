@@ -47,15 +47,15 @@ def test_load_rules_builtin_default_when_file_absent():
         S.RULES_PATH = saved
 
 
-def test_build_prompt_asks_for_one_language_with_rules_and_excerpt_note():
+def test_build_prompt_asks_for_one_language_with_rules_and_condensed_note():
     lines = [SummaryLine("S1", "zh", "hello")]
-    prompt = S.build_prompt(lines, "vi", "- my rule", sampled=True)
+    prompt = S.build_prompt(lines, "vi", "- my rule", condensed=True)
     assert "Vietnamese" in prompt
     assert "Chinese" not in prompt and "English" not in prompt
     assert "- my rule" in prompt
-    assert "excerpt" in prompt
+    assert "condensed" in prompt
     assert "[0] S1(zh): hello" in prompt
-    assert "excerpt" not in S.build_prompt(lines, "vi", "- my rule", sampled=False)
+    assert "condensed" not in S.build_prompt(lines, "vi", "- my rule", condensed=False)
 
 
 def test_build_prompt_injects_reference_as_background_before_the_transcript():
@@ -76,9 +76,9 @@ def test_build_prompt_truncates_an_overlong_reference():
     assert "x" * (S.REFERENCE_BUDGET + 1) not in prompt
 
 
-def test_build_prompt_targets_original_total_not_sampled():
+def test_build_prompt_targets_original_total_not_condensed():
     lines = [SummaryLine("S1", "zh", "x" * 100)]
-    prompt = S.build_prompt(lines, "en", "-", sampled=True, total_chars=24_000)
+    prompt = S.build_prompt(lines, "en", "-", condensed=True, total_chars=24_000)
     assert str(S.target_chars(24_000)) in prompt
 
 
@@ -344,6 +344,90 @@ def test_summarize_stops_early_when_asked():
                               should_stop=lambda: next(stopped))
     assert status == "partial"
     assert list(out) == ["zh"]
+
+
+def test_split_loses_nothing_and_leaves_no_stub():
+    lines = _lines({"S1": 130, "S2": 121})  # 25,100 characters: two full parts and a 1,100 stub
+    parts = S.split(lines)
+    assert [l for p in parts for l in p] == lines
+    sizes = [sum(len(l.text) for l in p) for p in parts]
+    assert len(parts) == 3 and max(sizes) - min(sizes) <= 200, sizes
+    assert S.split(lines[:5]) == [lines[:5]]
+
+
+def test_parse_notes_takes_the_speaker_from_the_cited_line():
+    source = [SummaryLine("S1", "zh", "a", 11), SummaryLine("S2", "vi", "b", 12)]
+    notes = S.parse_notes("以下是重點：\n- 週五交貨 [12]\n- S1 反對 || 11\n- 沒有出處\n- 捏造 [99]", source)
+    assert notes == [SummaryLine("S2", "vi", "週五交貨", 12), SummaryLine("S1", "zh", "S1 反對", 11)]
+
+
+def _long_meeting(notes_reply: Callable[[list[int]], str]) -> tuple[dict, str, list[str]]:
+    lines = [SummaryLine("S1", "zh", f"{i:04d}" + "x" * 96, i) for i in range(1, 301)]
+    prompts: list[str] = []
+
+    def chat(prompt: str) -> str:
+        prompts.append(prompt)
+        if "Take notes on it" in prompt:
+            return notes_reply([i for i in range(1, 301) if f"\n[{i}] " in prompt])
+        return _valid(decisions=["the last word || 300"])
+    return *S.summarize(lines, ["zh", "vi"], chat), prompts
+
+
+def test_summarize_reads_every_line_of_a_long_meeting():
+    out, status, prompts = _long_meeting(lambda ids: "\n".join(f"- point {i} [{i}]" for i in ids))
+    assert status == "ok"
+    notes, finals = prompts[:3], prompts[3:]
+    assert len(finals) == 2, "the notes are taken once, not once per language"
+    assert all(sum(f"\n[{i}] " in p for p in notes) == 1 for i in range(1, 301))
+    assert all(f"[{i}] S1(zh): point {i}\n" in finals[0] for i in range(1, 301))
+    assert out["vi"]["decisions"] == [{"text": "the last word", "line": 300}]
+    # The second language used to be told 400: the citation count was kept in the length's variable.
+    assert all(f"about {S.target_chars(30_000)} characters" in p for p in finals)
+
+
+def test_summarize_samples_a_part_whose_notes_are_unusable():
+    out, status, prompts = _long_meeting(
+        lambda ids: "sorry" if 1 in ids else f"- point {ids[0]} [{ids[0]}]")
+    assert status == "ok"
+    assert sum("Take notes on it" in p for p in prompts) == 4, "one retry, for the bad part only"
+    assert "[1] S1(zh): 0001xxx" in prompts[-1] and "[101] S1(zh): point 101" in prompts[-1]
+    kept = sum(f"\n[{i}] " in prompts[-1] for i in range(1, 101))
+    assert 30 <= kept <= 40, kept
+
+
+def test_citation_accepts_a_range_inside_one_bracket():
+    valid = frozenset({38676, 38677})
+    assert S._pull_citation("要求維修[38675-38677]", valid) == ("要求維修", 38677)
+    assert S._pull_citation("質疑數量 [39056, 38676-38677]", valid) == ("質疑數量", 38676)
+
+
+def test_parse_response_rejects_a_reply_cut_off_inside_the_summary():
+    try:
+        S.parse_response("TITLE: T\nSUMMARY:\n同一句 同一句 同一句")
+    except ValueError as exc:
+        assert "stops inside SUMMARY" in str(exc)
+    else:
+        raise AssertionError("a truncated reply was accepted")
+
+
+def test_summarize_one_failed_call_costs_one_language_only():
+    def chat(prompt: str) -> str:
+        if "Vietnamese" in prompt.splitlines()[0]:
+            raise TimeoutError("timed out")
+        return _valid("zt")
+    out, status = S.summarize([SummaryLine("S1", "zh", "hi")], ["zh", "vi"], chat)
+    assert status == "partial" and list(out) == ["zh"]
+
+
+def test_summarize_raises_when_no_call_got_through():
+    def chat(prompt: str) -> str:
+        raise ConnectionRefusedError("ollama is off")
+    try:
+        S.summarize([SummaryLine("S1", "zh", "hi")], ["zh"], chat)
+    except ConnectionRefusedError:
+        pass
+    else:
+        raise AssertionError("an unreachable model was stored as a failed summary")
 
 
 def main() -> None:

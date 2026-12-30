@@ -257,7 +257,8 @@ def _summarize_stage(store: Store, session_id: int, languages: list[str],
     # 8192 leaves no output budget and Ollama answers with a single terse line. num_predict caps
     # the reply so it stops instead of generating until the window fills.
     mt = summarize.max_tokens_for(target)
-    chat = chat_for(llm_cfg, api_key, max_tokens=mt, num_ctx=16384, num_predict=mt,
+    # 6000: what a full prompt leaves of the window, and twice the longest real reply measured.
+    chat = chat_for(llm_cfg, api_key, max_tokens=mt, num_ctx=16384, num_predict=min(mt, 6000),
                     temperature=0.5, repeat_penalty=1.2, model=llm_cfg.summary_model)
     if chat is None:
         # No LLM configured. Record it rather than returning silently: the card otherwise shows
