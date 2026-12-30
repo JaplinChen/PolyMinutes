@@ -252,12 +252,15 @@ def _summarize_stage(store: Store, session_id: int, languages: list[str],
         return
 
     lines = [summarize.SummaryLine(r["speaker"], r["lang"], r["source"], id=r["id"]) for r in rows]
-    target = summarize.target_chars(sum(len(l.text) for l in lines))
+    total = sum(len(l.text) for l in lines)
+    target = summarize.target_chars(total)
     # Room for the transcript excerpt (INPUT_BUDGET chars) plus a long detailed reply; the default
     # 8192 leaves no output budget and Ollama answers with a single terse line. num_predict caps
     # the reply so it stops instead of generating until the window fills.
     mt = summarize.max_tokens_for(target)
-    # 6000: what a full prompt leaves of the window, and twice the longest real reply measured.
+    if total > summarize.INPUT_BUDGET:
+        mt = max(mt, 6000)  # notes on half such a meeting may run to 6,000 characters
+    # 6000: about what a full prompt leaves of the window, and twice the longest real reply measured.
     chat = chat_for(llm_cfg, api_key, max_tokens=mt, num_ctx=16384, num_predict=min(mt, 6000),
                     temperature=0.5, repeat_penalty=1.2, model=llm_cfg.summary_model)
     if chat is None:
@@ -275,7 +278,9 @@ def _summarize_stage(store: Store, session_id: int, languages: list[str],
                 for code, name in store.speaker_names(session_id).items() if name}
     result, status = summarize.summarize(lines, languages, _cancellable(chat, cancel),
                                          speakers=speakers, should_stop=cancel.is_set,
-                                         reference=reference)
+                                         reference=reference,
+                                         on_progress=lambda done, total: jobs.set_progress(
+                                             session_id, done=done, total=total))
     # Landed even when partial: two of three languages beats none, the card says so, and
     # regenerating later is one click. Nothing at all came back → failed is still worth storing,
     # because "tried and failed" and "never ran" are different answers to "where is my summary".
