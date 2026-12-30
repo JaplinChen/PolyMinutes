@@ -32,6 +32,9 @@ export default defineConfig({
         target: 'http://localhost:8010',
         changeOrigin: true,
         secure: false,
+        // Without the caller's address the server takes every proxied request for this machine,
+        // which needs no access token. Matters once Vite runs with --host.
+        xfwd: true,
       },
       // Subtitle stream. Without ws:true this silently falls back to a failed
       // HTTP upgrade and the live page shows nothing.
@@ -39,6 +42,7 @@ export default defineConfig({
         target: 'http://localhost:8010',
         ws: true,
         changeOrigin: true,
+        xfwd: true,
       },
     },
   },

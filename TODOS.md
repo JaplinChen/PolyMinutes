@@ -30,8 +30,8 @@ glossary。本輪只加長度上限（截斷）。若日後出現「glossary 長
 
 ## 已知但未排程
 
-- `server/main.py` 完全沒有驗證。單機 localhost 情境下可接受，
-  若日後暴露到內網需重新評估（審查發現 E6）。
+- 區網存取已有權杖驗證（`server/access.py`，原審查發現 E6），但走 HTTP、未加密，
+  且所有人共用一組權杖、權限相同。若要開放到信任的內網以外，需先加 HTTPS 與個別帳號。
 - forced-language 架構：`is_degenerate` / `dominant_languages` /
   `MIN_LANGUAGE_EVIDENCE` 都是「強制錯語言會塌成復讀」的補丁。
   替代方案是一律 auto-detect + 事後多數決，live 端語言先驗只用於顯示

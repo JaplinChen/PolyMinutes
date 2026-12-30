@@ -494,6 +494,12 @@ async def import_recording(request: Request, filename: str = "upload") -> dict:
     return {"id": session_id, **(jobs.state(session_id) or {})}
 
 
+# What import-url may read off this machine. A list, not mimetypes: on Windows that asks the registry.
+MEDIA_SUFFIXES = frozenset(
+    ".mp4 .m4v .mov .mkv .webm .avi .wmv .flv .ts .mts .m2ts .mpg .mpeg .3gp .ogv "
+    ".mp3 .m4a .aac .wav .flac .ogg .oga .opus .wma .amr .aif .aiff .caf .mka".split())
+
+
 @router.post("/api/sessions/import-url")
 def import_url(body: dict) -> dict:
     """Import a meeting from a link or a path the server can read.
@@ -517,17 +523,14 @@ def import_url(body: dict) -> dict:
         raise HTTPException(503, "yt-dlp is not installed — pip install yt-dlp")
     if not is_link and not Path(url).is_file():
         raise HTTPException(400, f"not a http(s) URL, and the server finds no file at: {url}")
+    if not is_link and Path(url).suffix.lower() not in MEDIA_SUFFIXES:
+        raise HTTPException(400, "not an audio or video file")
 
     tag, wav = _import_slot()
     source = config.RECORDINGS_DIR / f"import-{tag}.download"
     started = ingest.meeting_time(Path(url).name, None if is_link else Path(url))
     session_id = main.store.start_session(started, str(wav))
     main.store.end_session(session_id, started)
-    # A file on a share is watched where it already lives — copying gigabytes to gain a second copy
-    # of the same video is disk for nothing. A link is not kept: yt-dlp fetches bestaudio, so there
-    # is no video to keep without downloading the whole thing a second time.
-    if not is_link:
-        main.store.set_media_path(session_id, str(Path(url)))
 
     def run(cancel):
         cues, sub_lang = [], ""
@@ -551,6 +554,11 @@ def import_url(body: dict) -> dict:
         else:
             # Someone else's file on someone else's share: extracted from, never deleted.
             ingest.extract_audio(Path(url), wav)
+            # A file on a share is watched where it already lives — copying gigabytes to gain a second
+            # copy of the same video is disk for nothing. A link is not kept: yt-dlp fetches bestaudio,
+            # so there is no video to keep without downloading the whole thing a second time.
+            # Only once ffmpeg found audio in it: /video serves whatever this names.
+            main.store.set_media_path(session_id, str(Path(url)))
         if cues:
             main.postprocess.subtitle_session(main.store, session_id, cues, sub_lang,
                                               main.state["cfg"], main._make_translator(),

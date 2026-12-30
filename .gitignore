@@ -10,6 +10,7 @@ dashboard/dist/
 config.json
 llm.json
 llm_keys.json
+access_token.txt
 polyminutes.db*
 recordings/
 transcripts/
