@@ -1181,8 +1181,8 @@ def test_video_serves_ranges_and_disappears_with_the_meeting(client: TestClient)
     open_ended = client.get(f"/api/sessions/{session}/video", headers={"Range": "bytes=2040-"})
     assert open_ended.status_code == 206 and len(open_ended.content) == 8
 
-    assert client.get(f"/api/sessions/{session}/video",
-                      headers={"Range": "bytes=9000-"}).status_code == 416
+    for bad in ("bytes=9000-", "bytes=10-5"):
+        assert client.get(f"/api/sessions/{session}/video", headers={"Range": bad}).status_code == 416, bad
 
     with patch.object(routes_sessions, "VIDEO_CHUNK", 100):
         greedy = client.get(f"/api/sessions/{session}/video", headers={"Range": "bytes=0-2047"})
