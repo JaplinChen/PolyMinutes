@@ -9,11 +9,12 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from fastapi.testclient import TestClient
 
-from . import asr_gpu, config, jobs, main
+from . import asr_gpu, config, jobs, main, routes_sessions
 from .e2e_support import seed_session, wait_for
 
 
@@ -1161,7 +1162,8 @@ def test_video_serves_ranges_and_disappears_with_the_meeting(client: TestClient)
     """A line is watched by seeking one <video>, which needs Range — without it the browser has to
     fetch a two-hour meeting before it can play the line an hour in."""
     session = seed_session("range-test.wav")
-    video = config.RECORDINGS_DIR / "range-test.mp4"
+    # Named as the room names them: a header is latin-1, and the raw name in one answered 500.
+    video = config.RECORDINGS_DIR / "週會 họp.mp4"
     video.write_bytes(bytes(range(256)) * 8)
     main.store.set_media_path(session, str(video))
 
@@ -1181,6 +1183,10 @@ def test_video_serves_ranges_and_disappears_with_the_meeting(client: TestClient)
 
     assert client.get(f"/api/sessions/{session}/video",
                       headers={"Range": "bytes=9000-"}).status_code == 416
+
+    with patch.object(routes_sessions, "VIDEO_CHUNK", 100):
+        greedy = client.get(f"/api/sessions/{session}/video", headers={"Range": "bytes=0-2047"})
+    assert len(greedy.content) == 100 and greedy.headers["content-range"] == "bytes 0-99/2048"
 
     # A copy this project made goes with the meeting; nothing can reach it once the session is gone.
     assert client.delete(f"/api/sessions/{session}").status_code == 200

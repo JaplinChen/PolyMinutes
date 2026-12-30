@@ -12,7 +12,7 @@ from pathlib import Path
 
 import soundfile as sf
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 
 from . import asr, asr_gpu, config, correct, ingest, jobs, main, routes_speakers, translate
 
@@ -24,7 +24,7 @@ router = APIRouter()
 # whose end_time is wrong rather than a real utterance, and decoding it would tie up the card.
 RERUN_MAX_SECONDS = 60.0
 RERUN_PAD_SECONDS = 0.5
-# How much video one Range request without an end serves. Big enough that seeking is not a burst of
+# The most video one Range request serves. Big enough that seeking is not a burst of
 # requests, small enough that no response is a meeting-sized allocation.
 VIDEO_CHUNK = 4 << 20
 
@@ -581,9 +581,9 @@ def import_url(body: dict) -> dict:
 def session_video(session_id: int, request: Request) -> Response:
     """The meeting's original video, seekable.
 
-    Range by hand rather than FileResponse: this Starlette answers 200 with the whole file to a
-    Range request, and a <video> that cannot seek has to download a two-hour meeting before it can
-    play the line at 1:43:00. One slice per request, so nothing large is ever held in memory.
+    Slices by hand rather than FileResponse, which keeps the file open for as long as the player
+    stays paused, and Windows will not delete an open file along with its meeting. One capped slice
+    per request, so nothing large is ever held in memory.
     """
     session = main.store.session(session_id)
     if not session:
@@ -595,14 +595,15 @@ def session_video(session_id: int, request: Request) -> Response:
 
     size = path.stat().st_size
     kind = mimetypes.guess_type(path.name)[0] or "video/mp4"
-    head = {"Accept-Ranges": "bytes", "Content-Disposition": f'inline; filename="{path.name}"'}
+    head = {"Accept-Ranges": "bytes"}
     match = re.match(r"bytes=(\d*)-(\d*)", request.headers.get("range", ""))
     if not match or not match.group(1):
-        return Response(path.read_bytes(), media_type=kind, headers=head)
+        return FileResponse(path, media_type=kind, filename=path.name,
+                            content_disposition_type="inline")
     start = int(match.group(1))
     if start >= size:
         return Response(status_code=416, headers={**head, "Content-Range": f"bytes */{size}"})
-    end = min(int(match.group(2)) if match.group(2) else start + VIDEO_CHUNK - 1, size - 1)
+    end = min(int(match.group(2) or size), start + VIDEO_CHUNK - 1, size - 1)
     with path.open("rb") as f:
         f.seek(start)
         block = f.read(end - start + 1)
