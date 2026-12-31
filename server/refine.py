@@ -248,6 +248,19 @@ def azure_chat(api_key: str, endpoint: str, max_tokens: int = 4000, timeout: flo
     return chat
 
 
+def _runner_degraded(reply: dict) -> bool:
+    """Whether Ollama read a long prompt at a pace near the one it writes at.
+
+    Seen for hours at a stretch on 2026-12-30 (Ollama 0.40.26, a 31b model over two cards): the same
+    prompt read at 1,250 tokens/s, then at 14-41 while writing stayed at 19, until the model was
+    reloaded. Against its own writing speed, so that a machine that is merely slow does not count.
+    """
+    read, wrote = reply.get("prompt_eval_count") or 0, reply.get("eval_count") or 0
+    read_ns, wrote_ns = reply.get("prompt_eval_duration") or 0, reply.get("eval_duration") or 0
+    return (read >= 1000 and wrote >= 20 and wrote_ns > 0
+            and read / max(1, read_ns) < 3 * wrote / wrote_ns)
+
+
 def ollama_chat(model: str, endpoint: str = "http://127.0.0.1:11434", timeout: float = 900,
                 think: bool = False, num_ctx: int = 8192, num_predict: int | None = None,
                 temperature: float = 0.0, repeat_penalty: float | None = None):
@@ -285,6 +298,16 @@ def ollama_chat(model: str, endpoint: str = "http://127.0.0.1:11434", timeout: f
     if repeat_penalty is not None:
         options["repeat_penalty"] = repeat_penalty
 
+    def unload(why: str) -> None:
+        log.warning("ollama: %s, unloading %s so the next call starts it afresh", why, model)
+        req = urllib.request.Request(f"{root}/api/generate",
+                                     data=json.dumps({"model": model, "keep_alive": 0}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(req, timeout=30).close()
+        except OSError as exc:
+            log.warning("ollama: could not unload %s: %s", model, exc)
+
     def chat(prompt: str) -> str:
         body = json.dumps({
             "model": model,
@@ -298,8 +321,17 @@ def ollama_chat(model: str, endpoint: str = "http://127.0.0.1:11434", timeout: f
         }).encode()
         req = urllib.request.Request(f"{root}/api/generate", data=body,
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            text = json.load(r).get("response", "")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                reply = json.load(r)
+        except TimeoutError:
+            # Not for the live translator's short timeout, which a model still loading also trips.
+            if timeout >= 600:
+                unload(f"no reply in {timeout:.0f} s")
+            raise
+        if _runner_degraded(reply):
+            unload("prompt reading has slowed to a crawl")
+        text = reply.get("response", "")
         # Qwen and other reasoning models narrate before answering; the answer is what follows.
         return THINK.sub("", text)
 
