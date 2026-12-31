@@ -629,7 +629,9 @@ def test_markdown_export_carries_the_summary(client: TestClient) -> None:
     rev = main.store.session(session_id)["lines_rev"]
     main.store.set_summary(session_id, json.dumps(
         {"zh": {"title": "產線週會", "summary": "確認委外排程。", "decisions": ["交期延到週五"],
-                "actions": [{"text": "回覆採購單", "speaker": "S1"}]},
+                "actions": [{"text": "回覆採購單", "speaker": "S1"}],
+                "risks": [{"text": "供應商缺料", "line": None}],
+                "open_questions": [{"text": "是否加班", "line": None}]},
          "en": {"title": "Line weekly", "summary": "Confirmed outsourcing schedule.",
                 "decisions": [], "actions": []}}, ensure_ascii=False),
         "ok", rev, "2026-08-05T10:00:00")
@@ -638,6 +640,12 @@ def test_markdown_export_carries_the_summary(client: TestClient) -> None:
     md = client.get(f"/api/sessions/{session_id}/markdown").text
     assert "## 會議摘要" in md and "產線週會" in md and "Line weekly" in md, md[:400]
     assert "陳經理：回覆採購單" in md, md
+    from docx import Document
+    word = Document(io.BytesIO(client.get(f"/api/sessions/{session_id}/docx").content)).paragraphs
+    for heading, item in (("決議", "交期延到週五"), ("風險與待確認", "供應商缺料"), ("未決議題與推測", "是否加班")):
+        assert f"**{heading}**\n\n- {item}" in md, md
+        assert item in [p.text for p in word], heading
+        assert any(p.text == heading and p.runs[0].bold for p in word), heading
     assert "⚠" not in md
 
     # Post-summary edits surface as a warning, not as silence.

@@ -716,6 +716,18 @@ def rewrite_session(store: Store, session_id: int, wav: Path, cfg: config.Config
     return utterances
 
 
+def _summary_sections(s: dict, names: dict[str, str]) -> list[tuple[str, list[str]]]:
+    """The non-empty item lists of one language's summary, for both exports."""
+    sections = [
+        ("決議", [summarize.item_text(d) for d in s.get("decisions") or []]),
+        ("行動項目", [f"{names.get(a.get('speaker', ''), a.get('speaker')) or '（未指定）'}："
+                  f"{a.get('text', '')}" for a in s.get("actions") or []]),
+        ("風險與待確認", [summarize.item_text(x) for x in s.get("risks") or []]),
+        ("未決議題與推測", [summarize.item_text(x) for x in s.get("open_questions") or []]),
+    ]
+    return [(title, items) for title, items in sections if items]
+
+
 def _summary_markdown(store: Store, session_id: int, names: dict[str, str]) -> list[str]:
     """The summary block of the export, every generated language in full.
 
@@ -740,13 +752,8 @@ def _summary_markdown(store: Store, session_id: int, names: dict[str, str]) -> l
         out += ["> ⚠ 摘要生成後逐字稿曾被修改，內容可能與下方逐字稿不一致。", ""]
     for lang, s in per_language.items():
         out += [f"### {s.get('title') or lang}（{lang}）", "", s.get("summary", ""), ""]
-        if s.get("decisions"):
-            out += ["**決議**", ""] + [f"- {summarize.item_text(d)}" for d in s["decisions"]] + [""]
-        if s.get("actions"):
-            out += ["**行動項目**", ""]
-            out += [f"- {names.get(a.get('speaker', ''), a.get('speaker')) or '（未指定）'}："
-                    f"{a.get('text', '')}" for a in s["actions"]]
-            out += [""]
+        for title, items in _summary_sections(s, names):
+            out += [f"**{title}**", ""] + [f"- {item}" for item in items] + [""]
     return out
 
 
@@ -816,15 +823,10 @@ def to_docx(store: Store, session_id: int) -> bytes:
             doc.add_heading(f"{s.get('title') or lang}（{lang}）", level=2)
             if s.get("summary"):
                 doc.add_paragraph(s["summary"])
-            if s.get("decisions"):
-                doc.add_paragraph("決議").bold = True
-                for d in s["decisions"]:
-                    doc.add_paragraph(summarize.item_text(d), style="List Bullet")
-            if s.get("actions"):
-                doc.add_paragraph("行動項目").bold = True
-                for a in s["actions"]:
-                    who = names.get(a.get("speaker", ""), a.get("speaker")) or "（未指定）"
-                    doc.add_paragraph(f"{who}：{a.get('text', '')}", style="List Bullet")
+            for title, items in _summary_sections(s, names):
+                doc.add_paragraph().add_run(title).bold = True
+                for item in items:
+                    doc.add_paragraph(item, style="List Bullet")
 
     speakers = sorted({l["speaker"] for l in lines},
                       key=lambda s: (0, int(s[1:])) if s[1:].isdigit() else (1, s))

@@ -472,6 +472,18 @@ def test_long_meeting_items_come_from_their_own_call():
         assert out["zh"]["decisions"] == [{"text": "the last word", "line": 300}], bad
 
 
+def test_prose_in_the_wrong_language_is_sent_back_once():
+    chinese = _valid().replace("SUMMARY:\n", "SUMMARY:\n本次會議旨在追蹤各專案的交貨進度與材料短缺。")
+    english = _valid().replace("SUMMARY:\n", "SUMMARY:\nThe meeting tracked deliveries [12, 13] and a shortage 陳經理 raised.")
+    lines = [SummaryLine("S1", "zh", "hi", 12)]
+    for replies, expect in (([chinese, english], "deliveries and"), ([chinese, chinese], "本次會議")):
+        left = list(replies)
+        out, status = S.summarize(lines, ["en"], lambda p: left.pop(0))
+        assert status == "ok" and expect in out["en"]["summary"] and not left, out
+    left = [chinese]
+    assert S.summarize(lines, ["zh"], lambda p: left.pop(0))[1] == "ok"
+
+
 def test_background_notes_come_out_of_the_parts_room():
     prompts = []
     def chat(prompt: str) -> str:

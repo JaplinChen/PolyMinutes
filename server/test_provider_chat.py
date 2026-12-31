@@ -118,6 +118,41 @@ def test_chat_for_returns_none_without_key_for_cloud_provider():
     assert postmeeting.chat_for(cfg, "", max_tokens=50) is None
 
 
+def test_ollama_reloads_a_model_whose_prompt_reading_collapsed():
+    def bodies(read_s: float, tokens: int = 8000) -> list[dict]:
+        calls, restore = _capture({"response": "ok", "prompt_eval_count": tokens, "eval_count": 2000,
+                                   "prompt_eval_duration": int(read_s * 1e9), "eval_duration": int(103e9)})
+        try:
+            assert refine.ollama_chat("m")("p") == "ok"
+        finally:
+            restore()
+        return [json.loads(c.data) for c in calls]
+
+    assert len(bodies(6.4)) == 1, "healthy: 1,250 tokens/s against 19"
+    assert bodies(580)[1:] == [{"model": "m", "keep_alive": 0}]
+    assert len(bodies(60)) == 1, "a slow machine is not a broken runner"
+    assert len(bodies(40, tokens=500)) == 1, "too short a prompt to judge by"
+
+
+def test_ollama_reloads_after_a_long_timeout_only():
+    for timeout, expected in ((900, 2), (translate.LIVE_TIMEOUT, 1)):
+        sent, real = [], urllib.request.urlopen
+
+        def fake(req, timeout=None):
+            sent.append(req)
+            raise TimeoutError("timed out")
+
+        urllib.request.urlopen = fake
+        try:
+            refine.ollama_chat("m", timeout=timeout)("p")
+        except TimeoutError:
+            assert len(sent) == expected, (timeout, len(sent))
+        else:
+            raise AssertionError("the timeout was swallowed")
+        finally:
+            urllib.request.urlopen = real
+
+
 def test_chat_for_falls_back_to_local_ollama_without_key():
     """Privacy mode: cloud provider chosen, no key, but a local Ollama model is configured — the
     stage runs on this machine instead of returning no_llm."""

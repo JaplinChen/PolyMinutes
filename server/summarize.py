@@ -285,6 +285,12 @@ def build_prompt(lines: list[SummaryLine], lang: str, rules: str,
         "Every section except TITLE and SUMMARY may be empty — do not invent items to fill them.",
         "Put anything you are inferring rather than that was said outright in OPEN_QUESTIONS,",
         "never in SUMMARY as if it were fact.",
+        "",
+        # Last, because the rules and the transcript are mostly Chinese: told only in the first line,
+        # the model wrote the English summary's prose in Chinese for ten of twelve stored meetings.
+        f"Write the whole reply in {language_name(lang)}, including the SUMMARY text and any headings in it,",
+        "whatever language the rules and the transcript are in. Only the section labels stay as shown.",
+        "Put no line ids inside TITLE or SUMMARY.",
     ]
     return "\n".join(parts)
 
@@ -426,12 +432,22 @@ def _sections(raw: str) -> dict[str, list[str]]:
     return sections
 
 
+_PROSE_IDS = re.compile(r"\s*\[\d[\d\s,，、~\-–]*\]")
+_HAN = re.compile(r"[\u4e00-\u9fff]")
+
+
+def in_wrong_language(text: str, lang: str) -> bool:
+    """Chinese prose where another language was asked for. A fifth leaves room for people's names."""
+    return lang.split("-")[0] not in ("zh", "ja") and len(_HAN.findall(text)) > len(text) / 5
+
+
 def parse_response(raw: str, valid_speakers: frozenset[str] = frozenset(),
                    valid_lines: frozenset[int] = frozenset()) -> dict:
     """Split the labelled sections; a missing title or summary raises so the retry loop can say so."""
     sections = _sections(raw)
     title = _deamp("\n".join(sections.get("TITLE", [])))
-    summary = _deamp("\n".join(sections.get("SUMMARY", [])))
+    # Line ids in the prose are noise to a reader: only the items below turn one into a link.
+    summary = _PROSE_IDS.sub("", _deamp("\n".join(sections.get("SUMMARY", []))))
     if not title:
         raise ValueError(f"missing TITLE section: {raw[:200]!r}")
     if not summary:
@@ -573,6 +589,14 @@ def summarize(lines: list[SummaryLine], languages: list[str], chat: Callable[[st
                 continue  # both schema attempts failed; recorded as missing (status below)
 
         out[lang] = parsed  # kept from here on, whatever becomes of the calls that improve on it
+        if in_wrong_language(parsed["summary"], lang):
+            try:
+                retried = parse_response(ask(retry_prompt(
+                    prompt, raw, f"SUMMARY is in Chinese; write it in {language_name(lang)}")), valid, valid_lines)
+                if not in_wrong_language(retried["summary"], lang):
+                    out[lang] = parsed = retried
+            except ValueError:
+                pass
         if condensed:
             sections = _sections(ask(build_items_prompt(shown, lang, speakers, reference)))
             items = _items(sections, valid, valid_lines)
